@@ -20,10 +20,9 @@ from bcra_rag.domain.freeze import freeze_footer, names_freeze
 from bcra_rag.domain.guardrails import GuardrailPipeline, RailContext, RailResult, step
 from bcra_rag.domain.guardrails.copy import NO_CLAUSE, blocked_copy, detail_label
 from bcra_rag.domain.guardrails.types import first_block
-from bcra_rag.ports.llm import LlmBadJson, LlmPort, OnThinking
-from bcra_rag.schemas import ChatFilters, Citation, Finding, LlmDraft
+from bcra_rag.ports.llm import LlmBadJson, LlmPort
+from bcra_rag.schemas import Citation, Finding, LlmDraft
 from bcra_rag.use_cases.citations import (
-    apply_http_filters,
     citations_from_model,
     cite_failures,
     enrich_citations,
@@ -61,10 +60,8 @@ class GeneratedFromContext:
 @dataclass(frozen=True)
 class GenerateOptions:
     timeout_s: float
-    on_thinking: OnThinking | None = None
     on_phase: OnPhase | None = None
     thinking: bool | None = None
-    filters: ChatFilters | None = None
     chunk_chars: int = 1500
     doc_meta: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
     history: str = ""
@@ -84,12 +81,11 @@ async def _attempt(
     prompt: str,
     timeout_s: float,
     *,
-    on_thinking: OnThinking | None,
     thinking: bool | None,
 ) -> LlmDraft:
     try:
         async with asyncio.timeout(timeout_s):
-            return await llm.complete(prompt, on_thinking=on_thinking, thinking=thinking)
+            return await llm.complete(prompt, thinking=thinking)
     except TimeoutError as exc:
         raise LlmFailure("llm_timeout") from exc
     except LlmBadJson:
@@ -108,7 +104,6 @@ async def _complete_with_retry(
             llm,
             prompt,
             options.timeout_s,
-            on_thinking=options.on_thinking,
             thinking=options.thinking,
         )
         return draft, None
@@ -117,7 +112,7 @@ async def _complete_with_retry(
         if remaining <= 1.0:
             raise LlmFailure("llm_bad_json") from None
     try:
-        draft = await _attempt(llm, prompt, remaining, on_thinking=None, thinking=False)
+        draft = await _attempt(llm, prompt, remaining, thinking=False)
     except LlmBadJson as exc:
         raise LlmFailure("llm_bad_json") from exc
     return draft, "retry_no_thinking"
@@ -143,24 +138,20 @@ async def generate_from_context(
     ctx.delimiter = f"<<<DOC_{secrets.token_hex(3)}>>>"
     prompt = build_prompt(ctx, query, options.chunk_chars, options.history)
     await emit(options.on_phase, PHASE_GENERATE)
-    started = time.perf_counter()
     try:
         draft, retry_note = await _complete_with_retry(llm, prompt, options)
     except LlmFailure as failure:
-        ctx.generate_reason = failure.reason
         ctx.finding = Finding.SILENCIO
         ctx.answer = LLM_FAILURE_COPY[failure.reason]
         skipped = [step("generate", "generate", "skipped", detail_label(failure.reason))]
         return GeneratedFromContext(log=skipped, output_log=[], draft=None, blocked=None)
-    finally:
-        ctx.timings["llm_ms"] = (time.perf_counter() - started) * 1000
 
     called = "llm called" if retry_note is None else f"llm called ({retry_note})"
     generate_log = [step("generate", "generate", "pass", detail_label(called))]
     _adopt_draft(ctx, draft, options)
 
     await emit(options.on_phase, PHASE_VERIFY)
-    # Every output rail logs. Only an enforced block changes the answer.
+    # Every output rail logs. A block changes the answer.
     output_log = pipeline.run_named(pipeline.ids_for("output"), ctx, short_circuit=False)
     _demote(ctx)
     blocked = first_block(output_log)
@@ -182,10 +173,6 @@ def _adopt_draft(ctx: RailContext, draft: LlmDraft, options: GenerateOptions) ->
     ctx.draft_citation_ids = [item.id for item in draft.citations]
     ctx.cite_failures = cite_failures(draft.citations, ctx.turn_ids, ctx.hits)
     ctx.salvage = salvage_named(ctx)
-    if options.filters is not None:
-        ctx.citations = apply_http_filters(ctx.citations, options.filters)
-        if not ctx.citations:
-            ctx.finding = Finding.SILENCIO
 
 
 def _demote(ctx: RailContext) -> None:

@@ -12,7 +12,7 @@ from bcra_rag.api.turn_caps import TurnCaps
 from bcra_rag.auth import AuthModule
 from bcra_rag.domain.guardrails import GuardrailPipeline
 from bcra_rag.ports.index import IndexPort
-from bcra_rag.ports.llm import LlmPort, OnThinking
+from bcra_rag.ports.llm import LlmPort
 from bcra_rag.ports.session import SessionStore
 from bcra_rag.schemas import ChatResponse
 from bcra_rag.settings import Settings
@@ -42,9 +42,7 @@ class TurnService:
         gradio_request: gr.Request,
         message: str,
         session_id: str | None,
-        demo_key: str | None,
         thinking: bool | None = None,
-        on_thinking: OnThinking | None = None,
         on_phase: OnPhase | None = None,
     ) -> ChatResponse:
         """Answer one message (or run a command such as `/clear`) for this browser request."""
@@ -60,14 +58,10 @@ class TurnService:
             request=gradio_request,
             message=message,
             session_id=session_id or None,
-            k=None,
-            filters=None,
             request_id=new_request_id(),
             client_id=client_id_for(
                 gradio_request, trusted_proxy=self.auth.settings.trust_proxy
             ),
-            demo_key=demo_key,
-            on_thinking=on_thinking,
             thinking=thinking,
             on_phase=on_phase,
         )

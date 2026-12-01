@@ -14,8 +14,8 @@ from bcra_rag.domain.freeze import names_freeze
 from bcra_rag.domain.guardrails.types import RailContext
 from bcra_rag.domain.models import Chunk
 from bcra_rag.logconfig import configure_logging
-from bcra_rag.ports.llm import LlmBadJson, OnThinking
-from bcra_rag.schemas import ChatFilters, ChatRequest, Citation, Finding, LlmDraft
+from bcra_rag.ports.llm import LlmBadJson
+from bcra_rag.schemas import ChatRequest, Citation, Finding, LlmDraft
 from bcra_rag.settings import Settings
 from bcra_rag.use_cases.answer_query import AnswerQuery
 from bcra_rag.use_cases.generate import GenerateOptions, generate_from_context
@@ -44,7 +44,7 @@ def _uc(
 
 
 @pytest.mark.asyncio
-async def test_in_corpus_has_fuente_and_sidecar(tmp_path: Path) -> None:
+async def test_in_corpus_has_fuente(tmp_path: Path) -> None:
     use_case, llm = _uc(tmp_path)
     response = await use_case.run(
         ChatRequest(message="qué se exige hoy para liquidar el cobro de exportaciones"),
@@ -54,12 +54,10 @@ async def test_in_corpus_has_fuente_and_sidecar(tmp_path: Path) -> None:
     assert "Fuente:" in response.answer
     assert response.citations
     assert all(c.id in {"texto_ordenado", "A8359", "A3500"} for c in response.citations)
-    assert response.sidecar.top_k
     assert response.last_refresh == LAST_REFRESH
     assert response.to_as_of == TO_AS_OF
     assert llm.calls
     assert response.thinking is None
-    assert response.disclaimer
     assert {g.rule for g in response.guardrails} >= {
         "scope",
         "injection",
@@ -109,7 +107,8 @@ async def test_empty_model_citations_become_silencio(tmp_path: Path) -> None:
     )
     assert response.finding is Finding.SILENCIO
     assert response.citations == []
-    assert response.abstain_reason != "llm_unavailable"
+    assert any(g.rule == "cite-or-abstain" and g.verdict == "block" for g in response.guardrails)
+    assert "No hay modelo disponible" not in response.answer
 
 
 @pytest.mark.asyncio
@@ -216,7 +215,7 @@ async def test_named_a3500_uncited_draft_stays_silencio(tmp_path: Path) -> None:
     )
     assert response.finding is Finding.SILENCIO
     assert response.citations == []
-    assert response.abstain_reason == "cite-or-abstain"
+    assert any(g.rule == "cite-or-abstain" and g.verdict == "block" for g in response.guardrails)
 
 
 @pytest.mark.asyncio
@@ -242,7 +241,7 @@ async def test_similar_paraphrased_snippet_is_silencio(tmp_path: Path) -> None:
     )
     assert response.finding is Finding.SILENCIO
     assert response.citations == []
-    assert response.abstain_reason == "cite-or-abstain"
+    assert any(g.rule == "cite-or-abstain" and g.verdict == "block" for g in response.guardrails)
 
 
 @pytest.mark.asyncio
@@ -261,7 +260,9 @@ async def test_model_native_silencio_is_not_labeled_cite_or_abstain(
     )
     assert response.finding is Finding.SILENCIO
     assert response.citations == []
-    assert response.abstain_reason != "cite-or-abstain"
+    assert not any(
+        g.rule == "cite-or-abstain" and g.verdict == "block" for g in response.guardrails
+    )
 
 
 @pytest.mark.asyncio
@@ -359,7 +360,6 @@ async def test_weather_silencio_no_llm(tmp_path: Path) -> None:
         request_id="req-w",
     )
     assert response.finding is Finding.SILENCIO
-    assert response.abstain_reason == "scope"
     assert llm.calls == []
     assert response.thinking is None
     assert any(g.rule == "scope" and g.verdict == "block" for g in response.guardrails)
@@ -394,7 +394,11 @@ async def test_index_not_ready_no_llm(tmp_path: Path) -> None:
         request_id="req-nr",
     )
     assert response.finding is Finding.SILENCIO
-    assert response.abstain_reason == "index_not_ready"
+    assert "El índice no está listo." in response.answer
+    assert any(
+        g.rule == "generate" and g.verdict == "skipped" and g.detail == "el índice no está listo"
+        for g in response.guardrails
+    )
     assert llm.calls == []
     assert response.thinking is None
 
@@ -431,7 +435,7 @@ async def test_weather_after_camex_still_blocks_scope(tmp_path: Path) -> None:
         request_id="r2",
     )
     assert second.finding is Finding.SILENCIO
-    assert second.abstain_reason == "scope"
+    assert any(g.rule == "scope" and g.verdict == "block" for g in second.guardrails)
     assert len(llm.calls) == calls
 
 
@@ -449,7 +453,7 @@ async def test_followup_weather_after_camex_blocks_scope(tmp_path: Path) -> None
         request_id="r2",
     )
     assert second.finding is Finding.SILENCIO
-    assert second.abstain_reason == "scope"
+    assert any(g.rule == "scope" and g.verdict == "block" for g in second.guardrails)
     assert len(llm.calls) == calls
 
 
@@ -461,7 +465,7 @@ async def test_weather_with_bcra_keyword_blocks_scope(tmp_path: Path) -> None:
         request_id="req-w-bcra",
     )
     assert response.finding is Finding.SILENCIO
-    assert response.abstain_reason == "scope"
+    assert any(g.rule == "scope" and g.verdict == "block" for g in response.guardrails)
     assert llm.calls == []
 
 
@@ -478,7 +482,8 @@ async def test_llm_failure_is_silencio_not_exception_text(tmp_path: Path) -> Non
         request_id="llm",
     )
     assert response.finding is Finding.SILENCIO
-    assert response.abstain_reason == "llm_unavailable"
+    assert "No hay modelo disponible" in response.answer
+    assert any(g.rule == "generate" and g.verdict == "skipped" for g in response.guardrails)
     assert "RuntimeError" not in response.answer
     assert "LLM_API_KEY" not in response.answer
     assert response.thinking is None
@@ -495,16 +500,11 @@ class _SlowThinkingLlm:
         self,
         prompt: str,
         *,
-        on_thinking: OnThinking | None = None,
         thinking: bool | None = None,
     ) -> LlmDraft:
         del thinking
         self.calls.append(prompt)
-        acc = ""
         for _ in range(self.n):
-            acc += "pienso "
-            if on_thinking is not None:
-                await on_thinking(acc)
             await asyncio.sleep(self.chunk_s)
         return self.draft
 
@@ -543,44 +543,11 @@ async def test_thinking_past_timeout_is_silencio_not_partial_draft(
     assert "TimeoutError" not in ctx.answer
     assert "pienso" not in ctx.answer
     assert llm.calls
-    assert ctx.generate_reason == "llm_timeout"
-
-
-@pytest.mark.asyncio
-async def test_date_filter_drops_missing_fecha(tmp_path: Path) -> None:
-    from bcra_rag.domain.manifest import Manifest
-    from bcra_rag.domain.models import Chunk
-
-    settings, index, _ = seed_ready(tmp_path)
-    manifest = Manifest.load(settings.manifest_path)
-    manifest.documents["A3500"]["fecha"] = None
-    manifest.save()
-    index.upsert(
-        "A3500",
-        [
-            Chunk(
-                "A3500:1",
-                "Tipo de cambio de referencia. Comunicación A 3500.",
-                {"doc_kind": "comunicacion", "numero": "A3500"},
-            )
-        ],
+    assert "tardó demasiado" in ctx.answer
+    assert any(
+        item.rule == "generate" and item.verdict == "skipped" and "tardó demasiado" in item.detail
+        for item in result.log
     )
-    use_case = AnswerQuery(
-        settings,
-        index,
-        FakeLlm(IN_CORPUS_DRAFT),
-        InMemorySessionStore(),
-        default_pipeline(settings),
-    )
-    response = await use_case.run(
-        ChatRequest(
-            message="Qué dice la Comunicación A 3500?",
-            filters=ChatFilters(date_from="2000-01-01"),
-        ),
-        request_id="df",
-    )
-    assert response.finding is Finding.SILENCIO
-    assert response.citations == []
 
 
 @pytest.mark.asyncio
@@ -603,24 +570,6 @@ async def test_in_corpus_thinking_is_copied_not_remembered(tmp_path: Path) -> No
         request_id="think-2",
     )
     assert second.citations
-
-
-@pytest.mark.asyncio
-async def test_in_corpus_thinking_callback_receives_trace(tmp_path: Path) -> None:
-    draft = IN_CORPUS_DRAFT.model_copy(update={"thinking": "voy a citar el TO"})
-    use_case, _ = _uc(tmp_path, llm=FakeLlm(draft, think_chunks=["voy ", "voy a citar el TO"]))
-    seen: list[str] = []
-
-    async def on_thinking(text: str) -> None:
-        seen.append(text)
-
-    response = await use_case.run(
-        ChatRequest(message="qué se exige hoy para liquidar el cobro de exportaciones"),
-        request_id="think-live",
-        on_thinking=on_thinking,
-    )
-    assert seen == ["voy ", "voy a citar el TO"]
-    assert response.thinking == "voy a citar el TO"
 
 
 @pytest.mark.asyncio
@@ -673,20 +622,6 @@ async def test_typed_clear_does_not_retrieve(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_tipo_a_filter_drops_to(tmp_path: Path) -> None:
-    use_case, _ = _uc(tmp_path)
-    response = await use_case.run(
-        ChatRequest(
-            message="qué se exige hoy para liquidar el cobro de exportaciones",
-            filters=ChatFilters(tipo=["A"]),
-        ),
-        request_id="r-f",
-    )
-    assert all(c.tipo == "A" for c in response.citations)
-    assert all(c.id != "texto_ordenado" for c in response.citations)
-
-
-@pytest.mark.asyncio
 async def test_oversized_never_hits_llm(tmp_path: Path) -> None:
     settings, index, _ = seed_ready(tmp_path)
     settings = settings.model_copy(update={"max_message_chars": 20})
@@ -699,7 +634,7 @@ async def test_oversized_never_hits_llm(tmp_path: Path) -> None:
         request_id="big",
     )
     assert response.finding is Finding.SILENCIO
-    assert response.abstain_reason == "message_too_long"
+    assert any(g.rule == "length" and g.verdict == "block" for g in response.guardrails)
     assert llm.calls == []
 
 
@@ -717,36 +652,35 @@ def _chat_events(text: str) -> list[dict[str, object]]:
     return events
 
 
-def _configure_chat_log(tmp_path: Path) -> Path:
-    log_file = tmp_path / "logs" / "chat.log"
-    configure_logging(log_file=log_file)
-    return log_file
-
-
-def _assert_stdout_matches_file(
-    capsys: pytest.CaptureFixture[str], log_file: Path
-) -> dict[str, object]:
-    stored = _chat_events(log_file.read_text(encoding="utf-8"))
-    stdout = _chat_events(capsys.readouterr().out)
-    assert stored
-    assert stdout
-    assert stored[-1]["message"] == stdout[-1]["message"]
-    assert stored[-1]["finding"] == stdout[-1]["finding"]
-    return stored[-1]
+def _stdout_turn(capsys: pytest.CaptureFixture[str]) -> tuple[str, dict[str, object]]:
+    text = capsys.readouterr().out
+    events = _chat_events(text)
+    assert events
+    return text, events[-1]
 
 
 @pytest.mark.asyncio
 async def test_in_corpus_turn_is_logged(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    log_file = _configure_chat_log(tmp_path)
+    configure_logging()
     use_case, _ = _uc(tmp_path)
     question = "qué se exige hoy para liquidar el cobro de exportaciones"
     response = await use_case.run(ChatRequest(message=question), request_id="req-log")
-    event = _assert_stdout_matches_file(capsys, log_file)
-    for key in ("retrieve_ms", "llm_ms", "ttft_ms", "thinking_chars"):
-        assert key in event
-    assert event["abstain_reason"] is None
+    _, event = _stdout_turn(capsys)
+    for key in (
+        "retrieve_ms",
+        "llm_ms",
+        "ttft_ms",
+        "thinking_chars",
+        "prompt_tokens",
+        "completion_tokens",
+        "guardrail_latency_ms",
+        "abstain_reason",
+        "sidecar",
+        "disclaimer",
+    ):
+        assert key not in event
     assert event["message"] == question
     assert event["answer"] == response.answer
     assert event["finding"] == response.finding.value
@@ -769,13 +703,13 @@ async def test_in_corpus_turn_is_logged(
 async def test_named_a3500_turn_is_logged(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    log_file = _configure_chat_log(tmp_path)
+    configure_logging()
     use_case, _ = _uc(tmp_path)
     await use_case.run(
         ChatRequest(message="Qué dice la Comunicación A 3500?"),
         request_id="req-a3500",
     )
-    event = _assert_stdout_matches_file(capsys, log_file)
+    _, event = _stdout_turn(capsys)
     citations = event["citations"]
     assert isinstance(citations, list)
     assert any(item["id"] == "A3500" for item in citations)
@@ -788,7 +722,7 @@ async def test_named_a3500_turn_is_logged(
 async def test_named_paraphrase_logs_cite_failure(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    log_file = _configure_chat_log(tmp_path)
+    configure_logging()
     draft = LlmDraft(
         answer="Tipo de cambio de referencia. Fuente: A3500.",
         finding=Finding.DEFINICION,
@@ -805,7 +739,7 @@ async def test_named_paraphrase_logs_cite_failure(
         ChatRequest(message="Qué dice la Comunicación A 3500?"),
         request_id="req-cite-log",
     )
-    event = _assert_stdout_matches_file(capsys, log_file)
+    _, event = _stdout_turn(capsys)
     assert event["named_id"] == "A3500"
     assert event["retrieval_route"] == "named"
     failures = event["cite_failures"]
@@ -819,13 +753,13 @@ async def test_named_paraphrase_logs_cite_failure(
 async def test_weather_log_omits_cite_failures(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    log_file = _configure_chat_log(tmp_path)
+    configure_logging()
     use_case, llm = _uc(tmp_path)
     await use_case.run(
         ChatRequest(message="What's the weather in Madrid?"),
         request_id="req-weather-log",
     )
-    event = _assert_stdout_matches_file(capsys, log_file)
+    _, event = _stdout_turn(capsys)
     assert event["finding"] == Finding.SILENCIO.value
     assert "cite_failures" not in event
     assert llm.calls == []
@@ -835,11 +769,11 @@ async def test_weather_log_omits_cite_failures(
 async def test_no_advice_block_is_logged(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    log_file = _configure_chat_log(tmp_path)
+    configure_logging()
     use_case, llm = _uc(tmp_path)
     question = "Debería comprar dólares?"
     response = await use_case.run(ChatRequest(message=question), request_id="req-adv")
-    event = _assert_stdout_matches_file(capsys, log_file)
+    _, event = _stdout_turn(capsys)
     assert event["message"] == question
     assert event["finding"] == Finding.SILENCIO.value
     assert response.finding is Finding.SILENCIO
@@ -853,18 +787,16 @@ async def test_no_advice_block_is_logged(
 async def test_secret_token_is_redacted_in_chat_log(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    log_file = _configure_chat_log(tmp_path)
+    configure_logging()
     use_case, llm = _uc(tmp_path)
     token = "sk-abcdefghijklmnopqrstuvwxyz"
     await use_case.run(
         ChatRequest(message=f"mi clave es {token} sobre liquidar exportaciones"),
         request_id="req-secret",
     )
-    event = _assert_stdout_matches_file(capsys, log_file)
-    dumped = log_file.read_text(encoding="utf-8")
+    dumped, event = _stdout_turn(capsys)
     assert token not in dumped
     assert "[secret]" in event["message"]
-    assert event["policy_version"] == 3
     assert llm.calls == []
 
 
@@ -872,7 +804,7 @@ async def test_secret_token_is_redacted_in_chat_log(
 async def test_clear_turn_is_logged(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    log_file = _configure_chat_log(tmp_path)
+    configure_logging()
     sessions = InMemorySessionStore()
     use_case, llm = _uc(tmp_path, sessions=sessions)
     first = await use_case.run(
@@ -884,7 +816,7 @@ async def test_clear_turn_is_logged(
         ChatRequest(message="/clear", session_id=first.session_id),
         request_id="r2",
     )
-    event = _assert_stdout_matches_file(capsys, log_file)
+    _, event = _stdout_turn(capsys)
     assert event["message"] == "/clear"
     assert event["citations"] == []
     assert event["finding"] == Finding.SILENCIO.value
@@ -896,7 +828,7 @@ async def test_clear_turn_is_logged(
 async def test_empty_retrieval_silencio_is_logged(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    log_file = _configure_chat_log(tmp_path)
+    configure_logging()
     settings, _, _ = seed_ready(tmp_path)
     index = FakeIndex()
     index.upsert(
@@ -909,7 +841,7 @@ async def test_empty_retrieval_silencio_is_logged(
         ChatRequest(message="qué se exige hoy para liquidar el cobro de exportaciones"),
         request_id="req-empty-log",
     )
-    event = _assert_stdout_matches_file(capsys, log_file)
+    _, event = _stdout_turn(capsys)
     assert event["finding"] == Finding.SILENCIO.value
     assert event["citations"] == []
     assert llm.calls == []
@@ -920,19 +852,18 @@ async def test_empty_retrieval_silencio_is_logged(
 async def test_thinking_trace_is_not_logged(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    log_file = _configure_chat_log(tmp_path)
+    configure_logging()
     draft = IN_CORPUS_DRAFT.model_copy(update={"thinking": "voy a citar el TO"})
     use_case, _ = _uc(tmp_path, llm=FakeLlm(draft))
     response = await use_case.run(
         ChatRequest(message="qué se exige hoy para liquidar el cobro de exportaciones"),
         request_id="req-think-log",
     )
-    event = _assert_stdout_matches_file(capsys, log_file)
+    dumped, event = _stdout_turn(capsys)
     assert response.thinking == "voy a citar el TO"
     assert event["answer"] == response.answer
     assert event["finding"] == response.finding.value
     assert "thinking" not in event
-    dumped = log_file.read_text(encoding="utf-8")
     assert "voy a citar el TO" not in dumped
 
 
@@ -940,9 +871,9 @@ async def test_thinking_trace_is_not_logged(
 @pytest.mark.asyncio
 async def test_llm_timeout_reason(tmp_path: Path) -> None:
     class SlowLlm(FakeLlm):
-        async def complete(self, prompt, *, on_thinking=None, thinking=None):  # type: ignore[no-untyped-def]
+        async def complete(self, prompt, *, thinking=None):  # type: ignore[no-untyped-def]
             await asyncio.sleep(0.3)
-            return await super().complete(prompt, on_thinking=on_thinking, thinking=thinking)
+            return await super().complete(prompt, thinking=thinking)
 
     settings, index, _ = seed_ready(tmp_path)
     settings = settings.model_copy(update={"llm_timeout_s": 0.05})
@@ -956,7 +887,6 @@ async def test_llm_timeout_reason(tmp_path: Path) -> None:
     response = await use_case.run(
         ChatRequest(message="Qué dice la Comunicación A 3500?"), request_id="t"
     )
-    assert response.abstain_reason == "llm_timeout"
     assert "tardó demasiado" in response.answer
     assert names_freeze(response.answer, LAST_REFRESH, TO_AS_OF)
 
@@ -970,7 +900,6 @@ async def test_llm_bad_json_retries_without_thinking(tmp_path: Path) -> None:
         ChatRequest(message="Qué dice la Comunicación A 3500?"), request_id="r"
     )
     assert llm.thinking_args == [None, False]
-    assert response.abstain_reason != "llm_bad_json"
     assert any(
         g.rule == "generate" and "reintento sin razonamiento" in (g.detail or "")
         for g in response.guardrails
@@ -980,7 +909,7 @@ async def test_llm_bad_json_retries_without_thinking(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_llm_bad_json_twice(tmp_path: Path) -> None:
     class BadLlm(FakeLlm):
-        async def complete(self, prompt, *, on_thinking=None, thinking=None):  # type: ignore[no-untyped-def]
+        async def complete(self, prompt, *, thinking=None):  # type: ignore[no-untyped-def]
             self.thinking_args.append(thinking)
             raise LlmBadJson("bad")
 
@@ -990,7 +919,6 @@ async def test_llm_bad_json_twice(tmp_path: Path) -> None:
     response = await use_case.run(
         ChatRequest(message="Qué dice la Comunicación A 3500?"), request_id="b"
     )
-    assert response.abstain_reason == "llm_bad_json"
     assert "no se pudo leer" in response.answer
     assert llm.thinking_args == [None, False]
 

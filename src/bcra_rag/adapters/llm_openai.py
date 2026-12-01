@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -20,7 +19,7 @@ from pydantic import ValidationError
 
 from bcra_rag.domain.guardrails.copy import NO_CLAUSE
 from bcra_rag.domain.urls import TO_DOC_ID, normalize_comm_id
-from bcra_rag.ports.llm import LlmBadJson, OnThinking
+from bcra_rag.ports.llm import LlmBadJson
 from bcra_rag.schemas import Citation, Finding, LlmDraft
 from bcra_rag.settings import Settings
 
@@ -208,7 +207,6 @@ class LlmAdapter:
         self,
         prompt: str,
         *,
-        on_thinking: OnThinking | None = None,
         thinking: bool | None = None,
     ) -> LlmDraft:
         """Call the chat model. SYSTEM_PROMPT fixes the JSON shape and the six findings.
@@ -228,50 +226,22 @@ class LlmAdapter:
             ],
             "response_format": {"type": "json_object"},
             "stream": True,
-            "stream_options": {"include_usage": True},
         }
-        if self._settings.llm_seed is not None:
-            kwargs["seed"] = self._settings.llm_seed
-        extra = _thinking_extra_body(
-            self._settings.llm_base_url, enabled, self._settings.llm_reasoning_budget
-        )
+        extra = _thinking_extra_body(self._settings.llm_base_url, enabled)
         if extra is not None:
             kwargs["extra_body"] = extra
-        started = time.perf_counter()
         response = await client.chat.completions.create(**kwargs)
         assembler = ThinkAssembler()
-        prompt_tokens = 0
-        completion_tokens = 0
-        ttft_ms = 0.0
         truncated = False
         async for chunk in _as_chunk_iter(response):
-            usage = _usage_from_chunk(chunk)
-            if usage is not None:
-                prompt_tokens, completion_tokens = usage
             if _finish_reason(chunk) == "length":
                 truncated = True
-            grew = assembler.feed_chunk(chunk)
-            if grew and ttft_ms == 0.0:
-                ttft_ms = (time.perf_counter() - started) * 1000
-            if grew and on_thinking is not None:
-                visible = _strip_json_payload(
-                    assembler.thinking_text(), assembler.body_text()
-                ).strip()
-                if visible:
-                    await on_thinking(visible)
+            assembler.feed_chunk(chunk)
         trace, raw = assembler.finish()
         if truncated:
             raise LlmBadJson("truncated")
         draft = parse_llm_draft(raw or "{}")
-        return draft.model_copy(
-            update={
-                "thinking": trace,
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "ttft_ms": round(ttft_ms, 1),
-                "thinking_chars": len(trace),
-            }
-        )
+        return draft.model_copy(update={"thinking": trace})
 
 
 def _finish_reason(chunk: Any) -> str | None:
@@ -282,34 +252,18 @@ def _finish_reason(chunk: Any) -> str | None:
     return reason if isinstance(reason, str) else None
 
 
-def _usage_from_chunk(chunk: Any) -> tuple[int, int] | None:
-    usage = getattr(chunk, "usage", None)
-    if usage is None:
-        return None
-    prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
-    completion = int(getattr(usage, "completion_tokens", 0) or 0)
-    if prompt <= 0 and completion <= 0:
-        return None
-    return prompt, completion
-
-
 def _is_xai_base(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower()
     return host == "x.ai" or host.endswith(".x.ai")
 
 
-def _thinking_extra_body(
-    base_url: str, enabled: bool, budget: int = 0
-) -> dict[str, Any] | None:
+def _thinking_extra_body(base_url: str, enabled: bool) -> dict[str, Any] | None:
     if _is_xai_base(base_url):
         return None
-    body: dict[str, Any] = {
+    return {
         "enable_thinking": enabled,
         "chat_template_kwargs": {"enable_thinking": enabled},
     }
-    if budget > 0:
-        body["reasoning_budget"] = budget
-    return body
 
 
 def _thinking_and_content(message: Any) -> tuple[str, str]:

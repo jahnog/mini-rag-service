@@ -10,15 +10,8 @@ from bcra_rag.domain.guardrails.input import redact_secrets
 from bcra_rag.domain.guardrails.output import _quote_ok, anchor_span
 from bcra_rag.domain.models import Chunk
 from bcra_rag.domain.router import named_ids
-from bcra_rag.domain.urls import TO_DOC_ID, TO_PDF_URL, normalize_comm_id
-from bcra_rag.schemas import (
-    ChatFilters,
-    Citation,
-    Finding,
-    HitScore,
-    LlmDraft,
-    Sidecar,
-)
+from bcra_rag.domain.urls import TO_DOC_ID, TO_PDF_URL
+from bcra_rag.schemas import Citation, Finding, LlmDraft
 
 SNIPPET_CHARS = 280
 
@@ -87,30 +80,6 @@ def enrich_citations(
     return out
 
 
-def apply_http_filters(citations: list[Citation], filters: ChatFilters) -> list[Citation]:
-    return [item for item in citations if _passes(item, filters)]
-
-
-def _passes(citation: Citation, filters: ChatFilters) -> bool:
-    if filters.tipo and citation.tipo not in filters.tipo:
-        return False
-    if filters.comm_id and not _comm_id_matches(citation.id, filters.comm_id):
-        return False
-    fecha = citation.fecha or ""
-    if filters.date_from and (not fecha or fecha < filters.date_from):
-        return False
-    return not (filters.date_to and (not fecha or fecha > filters.date_to))
-
-
-def _comm_id_matches(citation_id: str, comm_id: str) -> bool:
-    if citation_id == comm_id:
-        return True
-    try:
-        return normalize_comm_id(citation_id) == normalize_comm_id(comm_id)
-    except ValueError:
-        return False
-
-
 def cite_failures(
     citations: list[Citation], turn_ids: set[str], hits: list[Chunk]
 ) -> list[dict[str, str]]:
@@ -167,17 +136,3 @@ def _replace_snippet(ctx: RailContext, index: int, slice_: str) -> str:
         return "none"
     ctx.citations[index] = citation.model_copy(update={"snippet": slice_})
     return "replaced_snippet"
-
-
-def build_sidecar(hits: list[Chunk], citations: list[Citation]) -> Sidecar:
-    top_k = [
-        HitScore(
-            id=_doc_id(chunk) or chunk.chunk_id,
-            score=float(chunk.metadata.get("score") or 0.0),
-        )
-        for chunk in hits
-    ]
-    retrieved = {item.id for item in top_k}
-    cited = {item.id for item in citations}
-    coverage = (len(cited & retrieved) / len(retrieved)) if retrieved else 0.0
-    return Sidecar(top_k=top_k[:8], citation_coverage=coverage, grounded=bool(citations))

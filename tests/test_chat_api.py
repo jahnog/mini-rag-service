@@ -11,7 +11,6 @@ from bcra_rag.adapters.llm_fake import FakeLlm
 from bcra_rag.adapters.session_memory import InMemorySessionStore
 from bcra_rag.auth import AuthSettings, FakeMailer, build_auth
 from bcra_rag.composition import build_app
-from bcra_rag.ports.llm import OnThinking
 from bcra_rag.schemas import Finding, LlmDraft
 from bcra_rag.settings import Settings
 from tests.chat_fixtures import (
@@ -59,11 +58,10 @@ class _DelayedLlm:
         self,
         prompt: str,
         *,
-        on_thinking: OnThinking | None = None,
         thinking: bool | None = None,
     ) -> LlmDraft:
         await asyncio.sleep(self.delay_s)
-        return await self.inner.complete(prompt, on_thinking=on_thinking, thinking=thinking)
+        return await self.inner.complete(prompt, thinking=thinking)
 
 
 def test_chat_keeps_json_contract_across_proxy_keepalives(
@@ -89,49 +87,12 @@ def test_chat_clear_http(tmp_path: Path) -> None:
     first = client.post(
         "/chat", json={"message": "qué se exige hoy para liquidar el cobro de exportaciones"}
     ).json()
-    cleared = client.post("/chat/clear", json={"session_id": first["session_id"]})
+    cleared = client.post("/chat", json={"message": "/clear", "session_id": first["session_id"]})
     assert cleared.status_code == 200
     body = cleared.json()
     assert body["citations"] == []
     assert body["finding"] == Finding.SILENCIO.value
     assert len(llm.calls) == 1
-
-
-def test_k_cap_422(tmp_path: Path) -> None:
-    client, llm, _, _ = make_client(tmp_path)
-    response = client.post(
-        "/chat",
-        json={"message": "Qué es el MULC?", "k": 9},
-    )
-    assert response.status_code == 422
-    assert llm.calls == []
-
-
-def test_filter_comm_id_normalizes(tmp_path: Path) -> None:
-    client, _, _, _ = make_client(tmp_path)
-    body = client.post(
-        "/chat",
-        json={
-            "message": "Qué dice la Comunicación A 3500?",
-            "filters": {"comm_id": "A 3500"},
-        },
-    ).json()
-    assert body["finding"] != "silencio" or body["citations"] == []
-    if body["citations"]:
-        assert all(c["id"] == "A3500" for c in body["citations"])
-
-
-def test_filter_tipo_a(tmp_path: Path) -> None:
-    client, _, _, _ = make_client(tmp_path)
-    body = client.post(
-        "/chat",
-        json={
-            "message": "qué se exige hoy para liquidar el cobro de exportaciones",
-            "filters": {"tipo": ["A"]},
-        },
-    ).json()
-    assert all(c["tipo"] == "A" for c in body["citations"])
-    assert all(c["id"] != "texto_ordenado" for c in body["citations"])
 
 
 def test_unauthenticated_chat_is_401(tmp_path: Path) -> None:
@@ -141,13 +102,6 @@ def test_unauthenticated_chat_is_401(tmp_path: Path) -> None:
     assert response.json()["detail"] == "authentication required"
     assert llm.calls == []
     assert sessions.get("missing") == []
-
-
-def test_unauthenticated_clear_is_401(tmp_path: Path) -> None:
-    client, llm, _, _ = make_client(tmp_path, authenticate=False)
-    response = client.post("/chat/clear", json={"session_id": "x"})
-    assert response.status_code == 401
-    assert llm.calls == []
 
 
 def test_session_id_is_not_shared_across_mailboxes(tmp_path: Path) -> None:
@@ -203,38 +157,6 @@ def test_health_public_without_cookie(tmp_path: Path) -> None:
     assert response.status_code == 200
 
 
-def test_demo_key_is_not_a_substitute_for_session(tmp_path: Path) -> None:
-    settings, index, _ = seed_ready(tmp_path)
-    settings = settings.model_copy(update={"demo_api_key": "secret"})
-    client, llm, _, _ = make_client(
-        tmp_path, settings=settings, index=index, authenticate=False
-    )
-    denied = client.post(
-        "/chat",
-        json={"message": "Qué es el MULC?"},
-        headers={"x-demo-key": "secret"},
-    )
-    assert denied.status_code == 401
-    assert denied.json()["detail"] == "authentication required"
-    assert llm.calls == []
-
-
-def test_demo_api_key_required(tmp_path: Path) -> None:
-    settings, index, _ = seed_ready(tmp_path)
-    settings = settings.model_copy(update={"demo_api_key": "secret"})
-    client, llm, _, _ = make_client(tmp_path, settings=settings, index=index)
-    denied = client.post("/chat", json={"message": "Qué es el MULC?"})
-    assert denied.status_code == 401
-    ok = client.post(
-        "/chat",
-        json={"message": "Qué es el MULC?"},
-        headers={"x-demo-key": "secret"},
-    )
-    assert ok.status_code == 200
-    assert ok.json()["finding"] != "silencio" or ok.json()["abstain_reason"] != "scope"
-    assert llm.calls
-
-
 def test_unauthenticated_401_does_not_eat_chat_budget(tmp_path: Path) -> None:
     settings, index, _ = seed_ready(tmp_path)
     settings = settings.model_copy(update={"rate_limit_requests": 2, "rate_limit_window_s": 60})
@@ -260,13 +182,12 @@ def test_rate_limit_rejects_without_full_answer(tmp_path: Path) -> None:
     assert len(llm.calls) == 2
 
 
-def test_disclaimer_on_every_response(tmp_path: Path) -> None:
+def test_response_has_no_disclaimer_field(tmp_path: Path) -> None:
     client, _, _, _ = make_client(tmp_path)
     body = client.post("/chat", json={"message": "Qué es el MULC?"}).json()
-    assert "no oficial" in body["disclaimer"].lower()
-    assert "fecha del extracto" in body["disclaimer"].lower()
+    assert "disclaimer" not in body
     silencio = client.post("/chat", json={"message": "What's the weather in Madrid?"}).json()
-    assert silencio["disclaimer"]
+    assert "disclaimer" not in silencio
     assert silencio["finding"] == "silencio"
 
 
@@ -337,7 +258,9 @@ def test_clear_does_not_consume_email_cap(tmp_path: Path) -> None:
     client, llm, _, _ = make_client(tmp_path, settings=settings, index=index)
     first = client.post("/chat", json={"message": "Qué es el MULC?"})
     client.post("/chat", json={"message": "Qué es el MULC?"})
-    cleared = client.post("/chat/clear", json={"session_id": first.json()["session_id"]})
+    cleared = client.post(
+        "/chat", json={"message": "/clear", "session_id": first.json()["session_id"]}
+    )
     assert cleared.status_code == 200
     assert len(llm.calls) == 2
     assert client.post("/chat", json={"message": "Qué es el MULC?"}).status_code == 429
@@ -422,7 +345,10 @@ def test_scope_blocked_turn_is_refunded(tmp_path: Path) -> None:
     for _ in range(2):
         blocked = client.post("/chat", json={"message": "What's the weather in Madrid?"})
         assert blocked.status_code == 200
-        assert blocked.json()["abstain_reason"] == "scope"
+        body = blocked.json()
+        assert any(
+            item["rule"] == "scope" and item["verdict"] == "block" for item in body["guardrails"]
+        )
     answered = client.post("/chat", json={"message": "Qué es el MULC?"})
     assert answered.status_code == 200
     assert len(llm.calls) == 1

@@ -7,7 +7,7 @@ Turn a user question into a short cited answer or silencio, with a structured re
 ## Requirements
 
 ### Requirement: Structured cited answer
-The system SHALL return a structured response that includes: answer text with a `Fuente:` line when citations exist, finding (`obligacion`, `permiso`, `prohibicion`, `definicion`, `procedimiento`, or `silencio`), citations (id, tipo, fecha, punto when known, snippet, source URL), abstain flag and reason, `last_refresh`, `to_as_of`, per-query guardrail log, retrieval sidecar, request id, session id, and optional `thinking` (a reasoning trace from the language-model provider; absent, empty, or null when none). Citation `id` SHALL be the dump document id (`A8359` or `texto_ordenado`), never an internal chunk id. Citation `tipo` SHALL be `A` for Comunicaciones A (including reprint events) and SHALL NOT be `A` for the texto ordenado. Quoted clauses SHALL remain in Spanish even if the question is English. The visible answer SHALL name the dump freeze as a Spanish sentence of the form "Seg煤n el dump del <fecha> (texto ordenado al <to_as_of>)." where `<fecha>` is the calendar date of `last_refresh`; it MUST NOT print `last_refresh=` or `to_as_of=` identifiers. Abstain SHALL be true if and only if finding is `silencio`. Extra unknown fields MUST be rejected at the boundary. A chat request MUST NOT accept `thinking` as an input field.
+The system SHALL return a structured response that includes: answer text with a `Fuente:` line when citations exist, finding (`obligacion`, `permiso`, `prohibicion`, `definicion`, `procedimiento`, or `silencio`), citations (id, tipo, fecha, punto when known, snippet, source URL), abstain flag, `last_refresh`, `to_as_of`, per-query guardrail log, request id, session id, and optional `thinking` (a reasoning trace from the language-model provider; absent, empty, or null when none). Citation `id` SHALL be the dump document id (`A8359` or `texto_ordenado`), never an internal chunk id. Citation `tipo` SHALL be `A` for Comunicaciones A (including reprint events) and SHALL NOT be `A` for the texto ordenado. Quoted clauses SHALL remain in Spanish even if the question is English. The visible answer SHALL name the dump freeze as a Spanish sentence of the form "Seg煤n el dump del <fecha> (texto ordenado al <to_as_of>)." where `<fecha>` is the calendar date of `last_refresh`; it MUST NOT print `last_refresh=` or `to_as_of=` identifiers. Abstain SHALL be true if and only if finding is `silencio`. Extra unknown fields MUST be rejected at the boundary. A chat request MUST NOT accept `thinking` as an input field.
 
 #### Scenario: Successful in-corpus answer
 - **GIVEN** the index is ready
@@ -79,7 +79,8 @@ When the language model is called and the provider returns a reasoning trace, th
 - **GIVEN** the index is ready
 - **WHEN** the language-model call fails or no key is configured
 - **THEN** finding is `silencio`
-- **AND** `abstain_reason` is `llm_unavailable`
+- **AND** the answer says that no model is available
+- **AND** the generate step is skipped
 - **AND** `thinking` is absent, empty, or null
 - **AND** the answer does not contain exception text
 
@@ -114,22 +115,12 @@ The system SHALL set finding to `obligacion` or `prohibicion` only when the cite
 - **AND** no second language-model call is made to fix the finding
 
 ### Requirement: HTTP chat contract
-The system SHALL expose `POST /chat` that accepts message, optional session id, optional k, and optional filters (tipo, comm_id, date range), and SHALL return the structured response including session id. `POST /chat/stream` MAY exist; if it is not implemented, `POST /chat` remains the contract. Requested `k` MUST NOT exceed the platform maximum.
+The system SHALL expose `POST /chat` that accepts message and optional session id, and SHALL return the structured response including session id. Any other request field SHALL be rejected with HTTP 422. `POST /chat/stream` MAY exist; if it is not implemented, `POST /chat` remains the contract.
 
 #### Scenario: Chat request
 - **GIVEN** a ready index
 - **WHEN** a client posts `{ "message": "Que es el MULC?" }`
 - **THEN** the response includes answer, finding, citations, guardrails, session_id, last_refresh, and to_as_of
-
-### Requirement: Requested filters constrain citations
-If the client sends tipo, comm_id, or date filters, the system SHALL drop citations that miss those filters before the response is returned. If no citation remains, finding SHALL be silencio. Filter tipo `A` SHALL keep Comunicaci贸n A citations (including reprint events) and SHALL drop texto ordenado citations.
-
-#### Scenario: Tipo filter drops mismatches
-- **GIVEN** a question that would cite both a TO clause and a Comunicaci贸n A
-- **WHEN** the client requests filters that allow only tipo A
-- **THEN** remaining citations are tipo A
-- **AND** none are texto ordenado
-- **AND** if none remain, finding is silencio
 
 ### Requirement: Session memory
 The system SHALL keep the last six messages (three exchanges) per session id. If the client omits session id, the system SHALL mint one. The prompt for a turn SHALL include the last two exchanges of that session as prior conversation that is explicitly marked as context and not a citation source; each remembered message is truncated to 300 characters. Follow-up questions SHALL still retrieve from the dump; memory MUST NOT invent a circular: citations keep requiring a dump id retrieved this turn and an anchored snippet. When the latest message starts with a follow-up prefix (`y`, `and`, `ese`, `esa`, `eso`, `that`, `el punto`) or has three words or fewer and names no Comunicaci贸n, the retrieval query SHALL be the previous user question followed by the latest message. Idle sessions SHOULD expire after one hour.
@@ -159,7 +150,7 @@ The system SHALL keep the last six messages (three exchanges) per session id. If
 - **THEN** the prompt contains no "Conversaci贸n previa" block
 
 ### Requirement: Clear session
-The system SHALL clear a session when the user sends `/clear`, uses the UI clear action, or the client posts `POST /chat/clear` with that session id. After clear, the system SHALL NOT use prior turns. The clear acknowledgement SHALL NOT retrieve.
+The system SHALL clear a session when the user sends `/clear` (in the UI or as the `POST /chat` message) or uses the UI clear action. After clear, the system SHALL NOT use prior turns. The clear acknowledgement SHALL NOT retrieve.
 
 #### Scenario: Typed /clear
 - **GIVEN** a session with prior turns
@@ -169,22 +160,22 @@ The system SHALL clear a session when the user sends `/clear`, uses the UI clear
 
 #### Scenario: HTTP clear
 - **GIVEN** a session with prior turns
-- **WHEN** a client posts `POST /chat/clear` with that session id
+- **WHEN** a client posts `POST /chat` with message `/clear` and that session id
 - **THEN** subsequent questions do not use those turns
 - **AND** the acknowledgement has no retrieved citations
 
 ### Requirement: Index not ready
-When the document index is not ready, `POST /chat` SHALL return silencio with abstain reason `index_not_ready` and SHALL NOT invent CAMEX text. That path SHALL NOT retrieve and SHALL NOT call the language model.
+When the document index is not ready, `POST /chat` SHALL return silencio and the Spanish answer that the index is not ready, and SHALL NOT invent CAMEX text. That path SHALL NOT retrieve and SHALL NOT call the language model.
 
 #### Scenario: Empty dump
 - **GIVEN** no documents have been ingested
 - **WHEN** the user asks any CAMEX question
 - **THEN** finding is silencio
 - **AND** abstain is true
-- **AND** abstain_reason is `index_not_ready`
+- **AND** the answer says the index is not ready
 
 ### Requirement: Messy model citations must not drop dump hits
-When the index is ready and retrieval returned dump hits, the system SHALL still return a citation when the language-model JSON names a this-turn dump document id even if `citations` is a string, a list of strings, or objects that omit `tipo`. Citation `id` SHALL be a dump document id (`texto_ordenado` or `A####`), never an internal chunk id. Citation `tipo` SHALL be `TO` for the texto ordenado and `A` for Comunicaciones A. `POST /chat` citations SHALL be objects with `id` and `tipo`, not a string. `abstain_reason` MUST NOT be `llm_unavailable` solely because `citations` was messy. If the model omits usable citation ids, the system SHALL force finding `silencio` and empty citations and MUST NOT show the draft. Quoted clauses SHALL remain in Spanish even if the question is English. The answer SHALL name `last_refresh` and `to_as_of` on a successful in-corpus turn.
+When the index is ready and retrieval returned dump hits, the system SHALL still return a citation when the language-model JSON names a this-turn dump document id even if `citations` is a string, a list of strings, or objects that omit `tipo`. Citation `id` SHALL be a dump document id (`texto_ordenado` or `A####`), never an internal chunk id. Citation `tipo` SHALL be `TO` for the texto ordenado and `A` for Comunicaciones A. `POST /chat` citations SHALL be objects with `id` and `tipo`, not a string. The turn MUST NOT be the model-unavailable silencio solely because `citations` was messy. If the model omits usable citation ids, the system SHALL force finding `silencio` and empty citations and MUST NOT show the draft. Quoted clauses SHALL remain in Spanish even if the question is English. The answer SHALL name `last_refresh` and `to_as_of` on a successful in-corpus turn.
 
 #### Scenario: Citations field is a Fuente string
 - **GIVEN** the index is ready
@@ -194,7 +185,7 @@ When the index is ready and retrieval returned dump hits, the system SHALL still
 - **THEN** the chat response citations include dump id `texto_ordenado`
 - **AND** that citation鈥檚 `tipo` is `TO`
 - **AND** citations in `POST /chat` are objects, not a string
-- **AND** `abstain_reason` is not `llm_unavailable`
+- **AND** the answer is not the sentence that no model is available
 - **AND** the answer names `last_refresh` and `to_as_of`
 
 #### Scenario: Citations field is a list of dump ids
@@ -216,7 +207,7 @@ When the index is ready and retrieval returned dump hits, the system SHALL still
 - **WHEN** the language model returns JSON with an answer and no usable citation ids
 - **THEN** finding is silencio
 - **AND** citations are empty
-- **AND** `abstain_reason` is not `llm_unavailable`
+- **AND** the answer is not the sentence that no model is available
 
 #### Scenario: Named Com. A still cites the dump
 - **GIVEN** the index is ready
@@ -233,13 +224,14 @@ When the index is ready and retrieval returned dump hits, the system SHALL still
 - **AND** the clear path does not call the language model
 
 ### Requirement: Language-model call failure is still silencio
-When the language-model call fails, the system SHALL return finding `silencio` with an `abstain_reason` that names the failure class: `llm_timeout` when the configured wall-clock bound elapsed, `llm_bad_json` when the model body could not be read as the answer object after one retry with thinking disabled, and `llm_unavailable` for any other failure or when no language-model key is configured. Before declaring `llm_bad_json` the system SHALL strip a surrounding code fence and SHALL accept the last balanced JSON object in the body. Each reason SHALL have its own Spanish answer sentence; the answer MUST NOT contain exception text and SHALL still name the dump freeze. Empty retrieval remains silencio without a language-model call (existing empty-hits contract).
+When the language-model call fails, the system SHALL return finding `silencio` with a Spanish answer for that failure: the model took too long when the configured wall-clock bound elapsed, the model reply could not be read when the body could not be read as the answer object after one retry with thinking disabled, and no model is available for any other failure or when no language-model key is configured. Before treating the body as unreadable the system SHALL strip a surrounding code fence and SHALL accept the last balanced JSON object in the body. The answer MUST NOT contain exception text and SHALL still name the dump freeze. Empty retrieval remains silencio without a language-model call (existing empty-hits contract).
 
 #### Scenario: Missing key or failed call
 - **GIVEN** the index is ready
 - **WHEN** the language-model call raises a non-timeout, non-parse error or no key is configured
 - **THEN** finding is `silencio`
-- **AND** `abstain_reason` is `llm_unavailable`
+- **AND** the answer says that no model is available
+- **AND** the generate step is skipped
 - **AND** the answer does not contain exception text
 - **AND** the answer names `last_refresh`
 
@@ -260,11 +252,10 @@ When the language-model call fails, the system SHALL return finding `silencio` w
 - **AND** the turn uses the second draft
 - **AND** the generate step detail notes the retry
 
-#### Scenario: Unreadable body twice is llm_bad_json
+#### Scenario: Unreadable body twice says the reply could not be read
 - **GIVEN** both model bodies are unreadable
 - **WHEN** the turn is processed
 - **THEN** finding is `silencio`
-- **AND** `abstain_reason` is `llm_bad_json`
 - **AND** the answer says the model reply could not be read
 
 #### Scenario: Empty retrieval still does not call the model
@@ -341,7 +332,7 @@ When retrieval is a named Comunicaci贸n fetch and that dump id is in this turn鈥
 - **AND** abstain reason is `cite-or-abstain`
 
 ### Requirement: End-user layout does not pay for thinking
-A turn started from the end-user layout SHALL call the language model with thinking disabled unless `LLM_THINKING_USER_LAYOUT` is true; a turn from the staff layout SHALL use the `LLM_ENABLE_THINKING` setting. HTTP chat SHALL use the setting.
+A turn started from the end-user layout SHALL call the language model with thinking disabled; a turn from the staff layout SHALL use the `LLM_ENABLE_THINKING` setting. HTTP chat SHALL use the setting.
 
 #### Scenario: Usuario turn disables thinking
 - **GIVEN** an authenticated session in the end-user layout with default settings

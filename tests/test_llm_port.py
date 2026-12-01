@@ -38,35 +38,8 @@ async def test_fake_llm_keeps_thinking_trace() -> None:
             thinking="voy a citar A3500",
         )
     )
-    seen: list[str] = []
-
-    async def on_thinking(text: str) -> None:
-        seen.append(text)
-
-    draft = await llm.complete("prompt", on_thinking=on_thinking)
+    draft = await llm.complete("prompt")
     assert draft.thinking == "voy a citar A3500"
-    assert seen == ["voy a citar A3500"]
-
-
-@pytest.mark.asyncio
-async def test_fake_llm_think_chunks_grow_callback() -> None:
-    llm = FakeLlm(
-        LlmDraft(
-            answer="Fuente: A3500",
-            finding=Finding.DEFINICION,
-            citations=[],
-            thinking="voy a citar",
-        ),
-        think_chunks=["voy ", "voy a citar"],
-    )
-    seen: list[str] = []
-
-    async def on_thinking(text: str) -> None:
-        seen.append(text)
-
-    draft = await llm.complete("prompt", on_thinking=on_thinking)
-    assert draft.thinking == "voy a citar"
-    assert seen == ["voy ", "voy a citar"]
 
 
 @pytest.mark.asyncio
@@ -336,10 +309,8 @@ async def test_adapter_complete_coerces_string_citations() -> None:
     assert llm.calls == ["pregunta"]
     assert "extra_body" not in client.chat.completions.kwargs[0]
     assert client.chat.completions.kwargs[0]["stream"] is True
-    assert client.chat.completions.kwargs[0]["stream_options"] == {"include_usage": True}
+    assert "stream_options" not in client.chat.completions.kwargs[0]
     assert draft.thinking == ""
-    assert draft.prompt_tokens == 0
-    assert draft.completion_tokens == 0
 
 
 def _cited_json() -> str:
@@ -353,15 +324,14 @@ def _cited_json() -> str:
 
 
 @pytest.mark.asyncio
-async def test_adapter_reads_usage_from_trailing_chunk() -> None:
+async def test_adapter_trailing_usage_chunk_still_parses() -> None:
     chunks = _chunks_from_message(_cited_json())
     chunks.append(_StreamChunk(usage=_Usage(12, 7)))
     client = StubOpenAI(_cited_json(), chunks=chunks)
     llm = LlmAdapter(Settings(llm_api_key="sk-test"), client=client)
     draft = await llm.complete("pregunta")
-    assert draft.prompt_tokens == 12
-    assert draft.completion_tokens == 7
     assert draft.citations[0].id == "texto_ordenado"
+    assert draft.finding is Finding.OBLIGACION
 
 
 @pytest.mark.asyncio
@@ -453,13 +423,7 @@ async def test_adapter_streams_reasoning_then_json() -> None:
         ],
     )
     llm = LlmAdapter(Settings(llm_api_key="sk-test"), client=client)
-    seen: list[str] = []
-
-    async def on_thinking(text: str) -> None:
-        seen.append(text)
-
-    draft = await llm.complete("pregunta", on_thinking=on_thinking)
-    assert seen == ["pienso", "pienso el TO"]
+    draft = await llm.complete("pregunta")
     assert draft.thinking == "pienso el TO"
     assert "Fuente:" in draft.answer
     assert payload not in draft.thinking
@@ -477,30 +441,18 @@ async def test_adapter_splits_think_tags_across_chunks() -> None:
         ],
     )
     llm = LlmAdapter(Settings(llm_api_key="sk-test"), client=client)
-    seen: list[str] = []
-
-    async def on_thinking(text: str) -> None:
-        seen.append(text)
-
-    draft = await llm.complete("pregunta", on_thinking=on_thinking)
+    draft = await llm.complete("pregunta")
     assert draft.thinking == "reviso el dump"
-    assert seen[-1] == "reviso el dump"
     assert "Fuente:" in draft.answer
     assert payload not in draft.thinking
 
 
 @pytest.mark.asyncio
-async def test_adapter_json_only_stream_does_not_callback_body() -> None:
+async def test_adapter_json_only_stream_has_no_thinking() -> None:
     payload = _cited_json()
     client = StubOpenAI(payload)
     llm = LlmAdapter(Settings(llm_api_key="sk-test"), client=client)
-    seen: list[str] = []
-
-    async def on_thinking(text: str) -> None:
-        seen.append(text)
-
-    draft = await llm.complete("pregunta", on_thinking=on_thinking)
-    assert seen == []
+    draft = await llm.complete("pregunta")
     assert draft.thinking == ""
     assert "Fuente:" in draft.answer
 
@@ -554,40 +506,20 @@ async def test_adapter_unwraps_json_answer_in_reasoning() -> None:
         ],
     )
     llm = LlmAdapter(Settings(llm_api_key="sk-test"), client=client)
-    seen: list[str] = []
-
-    async def on_thinking(text: str) -> None:
-        seen.append(text)
-
-    draft = await llm.complete("pregunta", on_thinking=on_thinking)
+    draft = await llm.complete("pregunta")
     assert draft.thinking == clause
     assert "{" not in draft.thinking
     assert '"answer"' not in draft.thinking
-    assert seen
-    assert seen[-1] == clause
-    assert all("{" not in item and '"answer"' not in item for item in seen)
     assert "Fuente:" in draft.answer
 
 
 @pytest.mark.asyncio
 async def test_adapter_sends_generation_settings() -> None:
     client = StubOpenAI(_cited_json())
-    llm = LlmAdapter(_local_settings(llm_seed=7, llm_reasoning_budget=512), client=client)
-    await llm.complete("pregunta")
+    await LlmAdapter(_local_settings(), client=client).complete("pregunta")
     kwargs = client.chat.completions.kwargs[0]
     assert kwargs["temperature"] == 0.1
     assert kwargs["max_tokens"] == 1500
-    assert kwargs["seed"] == 7
-    assert kwargs["extra_body"]["reasoning_budget"] == 512
-
-
-@pytest.mark.asyncio
-async def test_adapter_default_has_no_seed_or_budget() -> None:
-    client = StubOpenAI(_cited_json())
-    await LlmAdapter(_local_settings(), client=client).complete("pregunta")
-    kwargs = client.chat.completions.kwargs[0]
-    assert "seed" not in kwargs
-    assert "reasoning_budget" not in kwargs["extra_body"]
 
 
 @pytest.mark.asyncio
@@ -595,14 +527,6 @@ async def test_adapter_thinking_override_beats_setting() -> None:
     client = StubOpenAI(_cited_json())
     await LlmAdapter(_local_settings(), client=client).complete("pregunta", thinking=False)
     assert client.chat.completions.kwargs[0]["extra_body"]["enable_thinking"] is False
-
-
-@pytest.mark.asyncio
-async def test_adapter_reports_ttft_and_thinking_chars() -> None:
-    client = StubOpenAI(_cited_json(), reasoning_content="pienso")
-    draft = await LlmAdapter(_local_settings(), client=client).complete("pregunta")
-    assert draft.thinking_chars == len("pienso")
-    assert draft.ttft_ms >= 0.0
 
 
 @pytest.mark.asyncio

@@ -97,11 +97,7 @@ def require_imap_env() -> ImapSettings:
 
 def browser_headers(base_url: str) -> dict[str, str]:
     origin = base_url.rstrip("/")
-    headers = {"Origin": origin, "Referer": f"{origin}/"}
-    demo = os.environ.get("DEMO_API_KEY", "").strip()
-    if demo:
-        headers["x-demo-key"] = demo
-    return headers
+    return {"Origin": origin, "Referer": f"{origin}/"}
 
 
 def raise_for_limiter(response: httpx.Response, *, what: str) -> None:
@@ -142,9 +138,9 @@ def post_chat(client: httpx.Client, message: str) -> httpx.Response:
 def post_chat_clear(
     client: httpx.Client, session_id: str | None = None
 ) -> httpx.Response:
-    payload = {"session_id": session_id or str(uuid.uuid4())}
-    response = client.post("/chat/clear", json=payload)
-    raise_for_limiter(response, what="POST /chat/clear")
+    payload = {"message": "/clear", "session_id": session_id or str(uuid.uuid4())}
+    response = client.post("/chat", json=payload)
+    raise_for_limiter(response, what="POST /chat /clear")
     return response
 
 
