@@ -35,6 +35,9 @@ class DeterministicEmbeddingFunction(EmbeddingFunction[Documents]):
             vectors.append(vec)
         return cast(Embeddings, vectors)
 
+    def embed_query(self, input: Documents) -> Embeddings:
+        return self(input)
+
     @staticmethod
     def name() -> str:
         return "deterministic"
@@ -96,6 +99,9 @@ class OpenAICompatibleEmbeddingFunction(EmbeddingFunction[Documents]):
             )
             vectors.extend(self._embed_batch(batch))
         return cast(Embeddings, vectors)
+
+    def embed_query(self, input: Documents) -> Embeddings:
+        return self(input)
 
     def _clip(self, text: str) -> str:
         if len(text) <= self._max_chars:

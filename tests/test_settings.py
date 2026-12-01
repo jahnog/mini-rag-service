@@ -77,7 +77,7 @@ def test_readme_debug_names_local_qwen_thinking() -> None:
     readme = Path(__file__).resolve().parents[1] / "README.md"
     text = readme.read_text(encoding="utf-8")
     debug = text.split("### Debug", 1)[1].split("### ", 1)[0]
-    assert "Qwen3.6-35B-A3B" in debug
+    assert "Qwen3.8-27B" in debug
     assert "LLM_ENABLE_THINKING" in debug
     assert "LLM_TIMEOUT_S" in debug
     assert "LLM_BASE_URL" in debug
