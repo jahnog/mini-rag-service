@@ -117,7 +117,7 @@ class Settings(BaseSettings):
 def _is_pair_url(url: str) -> bool:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    return parsed.port == 8083 and host in {"127.0.0.1", "localhost", "chita-ts"}
+    return parsed.port == 8083 and host in {"127.0.0.1", "localhost"}
 
 
 def _read_pair_api_key() -> str:

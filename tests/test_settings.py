@@ -45,6 +45,24 @@ def test_chat_settings_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert settings.llm_max_tokens == 1500
 
 
+def test_unset_pair_key_is_filled_from_the_pair_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pair_dir = tmp_path / ".config" / "pair"
+    pair_dir.mkdir(parents=True)
+    (pair_dir / "api.env").write_text("PAIR_API_KEY=from-pair-file\n", encoding="utf-8")
+    monkeypatch.setattr("bcra_rag.settings.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "http://127.0.0.1:8083/v1")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.x.ai/v1")
+    filled = Settings(data_dir=tmp_path / "data", _env_file=None)
+    assert filled.embedding_api_key == "from-pair-file"
+
+    monkeypatch.setenv("EMBEDDING_API_KEY", "explicit-key")
+    explicit = Settings(data_dir=tmp_path / "data", _env_file=None)
+    assert explicit.embedding_api_key == "explicit-key"
+
+
 def test_llm_generation_settings_from_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_TEMPERATURE", "0.7")
     monkeypatch.setenv("LLM_MAX_TOKENS", "800")
